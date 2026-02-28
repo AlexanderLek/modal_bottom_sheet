@@ -138,6 +138,8 @@ class ModalBottomSheet extends StatefulWidget {
 class ModalBottomSheetState extends State<ModalBottomSheet>
     with TickerProviderStateMixin {
   final GlobalKey _childKey = GlobalKey(debugLabel: 'BottomSheet child');
+  final Set<int> _activePointers = <int>{};
+  final Map<int, Offset> _lastPointerPositions = <int, Offset>{};
 
   ScrollController get _scrollController => widget.scrollController;
 
@@ -156,6 +158,9 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
   // Used on NotificationListener to detect if ScrollNotifications are
   // before or after the user stop dragging
   bool isDragging = false;
+  bool get _isPointerDown => _activePointers.isNotEmpty;
+  bool _sheetDragActive = false;
+  bool _scrollHandoffActive = false;
 
   bool get hasReachedWillPopThreshold =>
       widget.animationController.value < _willPopThreshold;
@@ -165,6 +170,8 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
 
   void _close() {
     isDragging = false;
+    _sheetDragActive = false;
+    _scrollHandoffActive = false;
     widget.onClosing();
   }
 
@@ -198,6 +205,9 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
 
     if (_dismissUnderway) return;
     isDragging = true;
+    if (primaryDelta > 0 && _scrollHandoffActive) {
+      _sheetDragActive = true;
+    }
 
     final progress = primaryDelta / (_childHeight ?? primaryDelta);
 
@@ -234,6 +244,8 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
 
     if (_dismissUnderway || !isDragging) return;
     isDragging = false;
+    _sheetDragActive = false;
+    _scrollHandoffActive = false;
     _bounceDragController.reverse();
 
     Future<void> tryClose() async {
@@ -267,6 +279,47 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
   // when user is trying to close the modal by dragging
   VelocityTracker? _velocityTracker;
   DateTime? _startTime;
+  double? _pendingDragEndVelocity;
+  ScrollHoldController? _innerScrollHoldController;
+
+  void _updateInnerScrollLock(bool shouldLock, ScrollPosition scrollPosition) {
+    if (shouldLock) {
+      _innerScrollHoldController ??= scrollPosition.hold(() {});
+      return;
+    }
+    _innerScrollHoldController?.cancel();
+    _innerScrollHoldController = null;
+  }
+
+  void _resetVelocityTracking() {
+    _velocityTracker = null;
+    _startTime = null;
+    _pendingDragEndVelocity = null;
+  }
+
+  bool get _shouldFinalizeFromPointerLifecycle =>
+      _scrollHandoffActive ||
+      _sheetDragActive ||
+      _pendingDragEndVelocity != null ||
+      _innerScrollHoldController != null;
+
+  void _finalizeDragIfNeeded([double? velocity]) {
+    if (!isDragging) {
+      _resetVelocityTracking();
+      if (_scrollController.hasClients) {
+        _updateInnerScrollLock(false, _scrollController.position);
+      }
+      return;
+    }
+    final trackedVelocity =
+        _velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0;
+    final endVelocity = velocity ?? _pendingDragEndVelocity ?? trackedVelocity;
+    _resetVelocityTracking();
+    if (_scrollController.hasClients) {
+      _updateInnerScrollLock(false, _scrollController.position);
+    }
+    _handleDragEnd(endVelocity);
+  }
 
   void _handleScrollUpdate(ScrollNotification notification) {
     assert(notification.context != null);
@@ -290,7 +343,7 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
         ? scrollPosition.pixels
         : scrollPosition.maxScrollExtent - scrollPosition.pixels;
 
-    if (offset <= 0) {
+    if (offset <= 0 || _sheetDragActive) {
       // Clamping Scroll Physics end with a ScrollEndNotification with a DragEndDetail class
       // while Bouncing Scroll Physics or other physics that Overflow don't return a drag end info
 
@@ -298,9 +351,12 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
       if (notification is ScrollEndNotification) {
         final dragDetails = notification.dragDetails;
         if (dragDetails != null) {
-          _handleDragEnd(dragDetails.primaryVelocity ?? 0);
-          _velocityTracker = null;
-          _startTime = null;
+          final velocity = dragDetails.primaryVelocity ?? 0;
+          if (_isPointerDown) {
+            _pendingDragEndVelocity = velocity;
+          } else {
+            _finalizeDragIfNeeded(velocity);
+          }
           return;
         }
       }
@@ -324,14 +380,20 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
       final startTime = _startTime!;
       final velocityTracker = _velocityTracker!;
       if (dragDetails != null) {
-        final duration = startTime.difference(DateTime.now());
+        if (_sheetDragActive && _isPointerDown) {
+          return;
+        }
+        if (offset <= 0 && dragDetails.delta.dy > 0) {
+          _scrollHandoffActive = true;
+        }
+        if (!_sheetDragActive && !(offset <= 0 && dragDetails.delta.dy > 0)) {
+          return;
+        }
+        final duration = DateTime.now().difference(startTime);
         velocityTracker.addPosition(duration, Offset(0, offset));
         _handleDragUpdate(dragDetails.delta.dy);
-      } else if (isDragging) {
-        final velocity = velocityTracker.getVelocity().pixelsPerSecond.dy;
-        _velocityTracker = null;
-        _startTime = null;
-        _handleDragEnd(velocity);
+      } else if (isDragging && !_isPointerDown) {
+        _finalizeDragIfNeeded();
       }
     }
   }
@@ -382,9 +444,11 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
                     delegate: _CustomBottomSheetLayout(bounceAnimation.value),
                     child: GestureDetector(
                       onVerticalDragUpdate: (details) {
+                        if (_scrollHandoffActive) return;
                         _handleDragUpdate(details.delta.dy);
                       },
                       onVerticalDragEnd: (details) {
+                        if (_scrollHandoffActive) return;
                         _handleDragEnd(details.primaryVelocity ?? 0);
                       },
                       child: NotificationListener<ScrollNotification>(
@@ -392,7 +456,90 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
                           _handleScrollUpdate(notification);
                           return false;
                         },
-                        child: child!,
+                        child: Listener(
+                          behavior: HitTestBehavior.translucent,
+                          onPointerDown: (event) {
+                            _activePointers.add(event.pointer);
+                            _lastPointerPositions[event.pointer] =
+                                event.position;
+                          },
+                          onPointerMove: (event) {
+                            final lastPosition =
+                                _lastPointerPositions[event.pointer] ??
+                                    event.position;
+                            _lastPointerPositions[event.pointer] =
+                                event.position;
+                            final dy = event.position.dy - lastPosition.dy;
+
+                            if (!_scrollController.hasClients) return;
+                            final scrollPosition = _scrollController.position;
+                            final isScrollReversed =
+                                scrollPosition.axisDirection ==
+                                    AxisDirection.down;
+                            final offset = isScrollReversed
+                                ? scrollPosition.pixels
+                                : scrollPosition.maxScrollExtent -
+                                    scrollPosition.pixels;
+
+                            // Fallback: when inner scroll notifications are delayed/missed,
+                            // bootstrap handoff directly from pointer movement at top edge.
+                            if (!_scrollHandoffActive &&
+                                offset <= 0 &&
+                                dy > 0 &&
+                                !_sheetDragActive) {
+                              _scrollHandoffActive = true;
+                            }
+
+                            if (_scrollHandoffActive &&
+                                (_sheetDragActive || (offset <= 0 && dy > 0))) {
+                              final shouldLockInnerScroll = _sheetDragActive &&
+                                  widget.animationController.value < 1.0 &&
+                                  dy < 0;
+                              _updateInnerScrollLock(
+                                shouldLockInnerScroll,
+                                scrollPosition,
+                              );
+
+                              if (_velocityTracker == null) {
+                                final pointerKind =
+                                    defaultPointerDeviceKind(context);
+                                _velocityTracker =
+                                    VelocityTracker.withKind(pointerKind);
+                                _startTime = DateTime.now();
+                              }
+                              _velocityTracker?.addPosition(
+                                event.timeStamp,
+                                event.position,
+                              );
+                              _handleDragUpdate(dy);
+
+                              if (_sheetDragActive &&
+                                  widget.animationController.value >= 1.0) {
+                                isDragging = false;
+                                _sheetDragActive = false;
+                                _scrollHandoffActive = false;
+                                _updateInnerScrollLock(false, scrollPosition);
+                              }
+                            }
+                          },
+                          onPointerUp: (event) {
+                            _activePointers.remove(event.pointer);
+                            _lastPointerPositions.remove(event.pointer);
+                            if (!_isPointerDown &&
+                                _shouldFinalizeFromPointerLifecycle) {
+                              _finalizeDragIfNeeded();
+                            }
+                          },
+                          onPointerCancel: (event) {
+                            _activePointers.remove(event.pointer);
+                            _lastPointerPositions.remove(event.pointer);
+                            if (!_isPointerDown &&
+                                _shouldFinalizeFromPointerLifecycle) {
+                              _finalizeDragIfNeeded();
+                            }
+                          },
+                          child: child!,
+                        ),
                       ),
                     ),
                   ),
