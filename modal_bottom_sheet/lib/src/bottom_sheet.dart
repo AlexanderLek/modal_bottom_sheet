@@ -161,6 +161,7 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
   bool get _isPointerDown => _activePointers.isNotEmpty;
   bool _sheetDragActive = false;
   bool _scrollHandoffActive = false;
+  bool _innerScrollProxyActive = false;
 
   bool get hasReachedWillPopThreshold =>
       widget.animationController.value < _willPopThreshold;
@@ -172,6 +173,7 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
     isDragging = false;
     _sheetDragActive = false;
     _scrollHandoffActive = false;
+    _innerScrollProxyActive = false;
     widget.onClosing();
   }
 
@@ -246,6 +248,7 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
     isDragging = false;
     _sheetDragActive = false;
     _scrollHandoffActive = false;
+    _innerScrollProxyActive = false;
     _bounceDragController.reverse();
 
     Future<void> tryClose() async {
@@ -297,6 +300,55 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
     _pendingDragEndVelocity = null;
   }
 
+  void _proxyInnerScrollFromPointerDelta(
+    ScrollPosition scrollPosition,
+    double dy,
+  ) {
+    final scrollDelta =
+        scrollPosition.axisDirection == AxisDirection.down ? -dy : dy;
+    if (scrollDelta == 0) return;
+
+    final nextPixels = (scrollPosition.pixels + scrollDelta).clamp(
+      scrollPosition.minScrollExtent,
+      scrollPosition.maxScrollExtent,
+    );
+    if (nextPixels != scrollPosition.pixels) {
+      scrollPosition.jumpTo(nextPixels.toDouble());
+    }
+  }
+
+  bool get _isSheetExpandedForHandoff =>
+      widget.animationController.value >= 0.98 ||
+      _bounceDragController.value > 0;
+
+  ScrollPosition? _resolveScrollPosition() {
+    if (!_scrollController.hasClients) return null;
+    final positions = _scrollController.positions;
+    if (positions.length == 1) {
+      return positions.first;
+    }
+    return positions.firstWhere(
+      (p) => p.isScrollingNotifier.value,
+      orElse: () => positions.first,
+    );
+  }
+
+  bool _proxyInnerScrollIfSheetExpanded(double dy) {
+    if (dy >= 0 || !_isSheetExpandedForHandoff) {
+      return false;
+    }
+    final scrollPosition = _resolveScrollPosition();
+    if (scrollPosition == null || scrollPosition.axis == Axis.horizontal) {
+      return false;
+    }
+    _innerScrollProxyActive = true;
+    _scrollHandoffActive = true;
+    _sheetDragActive = false;
+    _updateInnerScrollLock(false, scrollPosition);
+    _proxyInnerScrollFromPointerDelta(scrollPosition, dy);
+    return true;
+  }
+
   bool get _shouldFinalizeFromPointerLifecycle =>
       _scrollHandoffActive ||
       _sheetDragActive ||
@@ -306,6 +358,7 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
   void _finalizeDragIfNeeded([double? velocity]) {
     if (!isDragging) {
       _resetVelocityTracking();
+      _innerScrollProxyActive = false;
       if (_scrollController.hasClients) {
         _updateInnerScrollLock(false, _scrollController.position);
       }
@@ -324,17 +377,8 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
   void _handleScrollUpdate(ScrollNotification notification) {
     assert(notification.context != null);
     //Check if scrollController is used
-    if (!_scrollController.hasClients) return;
-
-    ScrollPosition scrollPosition;
-
-    if (_scrollController.positions.length > 1) {
-      scrollPosition = _scrollController.positions.firstWhere(
-          (p) => p.isScrollingNotifier.value,
-          orElse: () => _scrollController.positions.first);
-    } else {
-      scrollPosition = _scrollController.position;
-    }
+    final scrollPosition = _resolveScrollPosition();
+    if (scrollPosition == null) return;
 
     if (scrollPosition.axis == Axis.horizontal) return;
 
@@ -444,7 +488,25 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
                     delegate: _CustomBottomSheetLayout(bounceAnimation.value),
                     child: GestureDetector(
                       onVerticalDragUpdate: (details) {
-                        if (_scrollHandoffActive) return;
+                        if (_proxyInnerScrollIfSheetExpanded(
+                            details.delta.dy)) {
+                          return;
+                        }
+                        if (_scrollHandoffActive) {
+                          final scrollPosition = _resolveScrollPosition();
+                          if (scrollPosition == null) return;
+                          if ((_innerScrollProxyActive ||
+                                  (_sheetDragActive &&
+                                      _isSheetExpandedForHandoff)) &&
+                              details.delta.dy < 0) {
+                            _innerScrollProxyActive = true;
+                            _proxyInnerScrollFromPointerDelta(
+                              scrollPosition,
+                              details.delta.dy,
+                            );
+                          }
+                          return;
+                        }
                         _handleDragUpdate(details.delta.dy);
                       },
                       onVerticalDragEnd: (details) {
@@ -471,8 +533,8 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
                                 event.position;
                             final dy = event.position.dy - lastPosition.dy;
 
-                            if (!_scrollController.hasClients) return;
-                            final scrollPosition = _scrollController.position;
+                            final scrollPosition = _resolveScrollPosition();
+                            if (scrollPosition == null) return;
                             final isScrollReversed =
                                 scrollPosition.axisDirection ==
                                     AxisDirection.down;
@@ -480,6 +542,20 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
                                 ? scrollPosition.pixels
                                 : scrollPosition.maxScrollExtent -
                                     scrollPosition.pixels;
+
+                            if (_innerScrollProxyActive) {
+                              _proxyInnerScrollFromPointerDelta(
+                                scrollPosition,
+                                dy,
+                              );
+                              if (offset <= 0 && dy > 0) {
+                                _innerScrollProxyActive = false;
+                                _scrollHandoffActive = true;
+                                _sheetDragActive = true;
+                              } else {
+                                return;
+                              }
+                            }
 
                             // Fallback: when inner scroll notifications are delayed/missed,
                             // bootstrap handoff directly from pointer movement at top edge.
@@ -514,10 +590,11 @@ class ModalBottomSheetState extends State<ModalBottomSheet>
                               _handleDragUpdate(dy);
 
                               if (_sheetDragActive &&
-                                  widget.animationController.value >= 1.0) {
+                                  _isSheetExpandedForHandoff) {
                                 isDragging = false;
                                 _sheetDragActive = false;
-                                _scrollHandoffActive = false;
+                                _scrollHandoffActive = true;
+                                _innerScrollProxyActive = true;
                                 _updateInnerScrollLock(false, scrollPosition);
                               }
                             }

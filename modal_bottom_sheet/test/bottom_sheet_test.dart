@@ -62,6 +62,112 @@ void main() {
       });
     },
   );
+
+  testWidgets(
+    'inner scroll keeps moving up without lifting finger after sheet fully expands',
+    (tester) async {
+      ScrollController? modalController;
+
+      await _pumpWidget(
+        tester: tester,
+        onPressed: (context) {
+          showMaterialModalBottomSheet<void>(
+            context: context,
+            builder: (context) {
+              final controller = ModalScrollController.of(context)!;
+              modalController = controller;
+              return Material(
+                child: ListView.builder(
+                  controller: controller,
+                  itemCount: 200,
+                  itemBuilder: (_, index) => SizedBox(
+                    height: 56,
+                    child: Text('Item $index'),
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      );
+
+      await tester.tap(_textButtonWithText('Press me'));
+      await tester.pumpAndSettle();
+      expect(modalController, isNotNull);
+
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.text('Item 3')),
+      );
+      await gesture.moveBy(Offset(0, 120));
+      await tester.pump(Duration(milliseconds: 16));
+      await gesture.moveBy(Offset(0, -260));
+      await tester.pump(Duration(milliseconds: 16));
+
+      final beforeContinueUp = modalController!.offset;
+      await gesture.moveBy(Offset(0, -120));
+      await tester.pump(Duration(milliseconds: 16));
+      final afterContinueUp = modalController!.offset;
+
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(afterContinueUp, greaterThan(beforeContinueUp));
+    },
+  );
+
+  testWidgets(
+    'bar modal keeps inner scroll moving up without lifting finger',
+    (tester) async {
+      ScrollController? modalController;
+
+      await _pumpWidget(
+        tester: tester,
+        onPressed: (context) {
+          showBarModalBottomSheet<void>(
+            context: context,
+            expand: true,
+            builder: (context) {
+              final controller = ModalScrollController.of(context)!;
+              modalController = controller;
+              return Material(
+                child: ListView.builder(
+                  controller: controller,
+                  physics: ClampingScrollPhysics(),
+                  itemCount: 200,
+                  itemBuilder: (_, index) => SizedBox(
+                    height: 56,
+                    child: Text('Item $index'),
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      );
+
+      await tester.tap(_textButtonWithText('Press me'));
+      await tester.pumpAndSettle();
+      expect(modalController, isNotNull);
+
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.text('Item 3')),
+      );
+      await gesture.moveBy(Offset(0, 140));
+      await tester.pump(Duration(milliseconds: 16));
+      await gesture.moveBy(Offset(0, -320));
+      await tester.pump(Duration(milliseconds: 16));
+
+      final beforeContinueUp = modalController!.offset;
+      await gesture.moveBy(Offset(0, -120));
+      await tester.pump(Duration(milliseconds: 16));
+      final afterContinueUp = modalController!.offset;
+
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(afterContinueUp, greaterThan(beforeContinueUp));
+    },
+  );
 }
 
 Future<void> _pumpWidget({
